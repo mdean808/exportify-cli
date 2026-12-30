@@ -4,6 +4,7 @@
 
 import logging
 import re
+import secrets
 import shutil
 import sys
 import webbrowser
@@ -149,6 +150,7 @@ def init_spotify_client(cfg: dict, cache_path: Path) -> spotipy.Spotify:
     auth = SpotifyPKCE(
         client_id=creds["client_id"],
         redirect_uri=creds["redirect_uri"],
+        state=secrets.token_urlsafe(16),
         cache_path=str(cache_path),
         scope=[
             "user-library-read",
