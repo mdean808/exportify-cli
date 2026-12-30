@@ -6,6 +6,7 @@ import logging
 import re
 import shutil
 import sys
+import webbrowser
 from pathlib import Path
 
 import click
@@ -110,6 +111,37 @@ def resolve_sort_keys(sort_keys: list[str]) -> list[str]:
     return list(dict.fromkeys(resolved))
 
 
+def has_browser() -> bool:
+    try:
+        webbrowser.get()
+    except webbrowser.Error:
+        return False
+    return True
+
+
+def is_signed_in(auth: SpotifyPKCE) -> bool:
+    """Whether the saved sign-in still works. Refreshes it if needed."""
+    try:
+        token = auth.validate_token(auth.cache_handler.get_cached_token())
+    except SpotifyOauthError as err:
+        if err.error != "invalid_grant":
+            raise
+        return False
+    return token is not None
+
+
+def is_withheld(playlist: dict, error: Exception, own_id: str) -> bool:
+    """Whether Spotify won't share a playlist that belongs to someone else.
+
+    It answers 404 for the ones it makes itself, such as Discover Weekly."""
+    owner_id = (playlist.get("owner") or {}).get("id")
+    return (
+        isinstance(error, spotipy.SpotifyException)
+        and error.http_status in (403, 404)
+        and owner_id not in (None, own_id)
+    )
+
+
 def init_spotify_client(cfg: dict, cache_path: Path) -> spotipy.Spotify:
     """Initialize Spotify client with PKCE manager."""
     creds = cfg["spotify"]
@@ -118,14 +150,26 @@ def init_spotify_client(cfg: dict, cache_path: Path) -> spotipy.Spotify:
         client_id=creds["client_id"],
         redirect_uri=creds["redirect_uri"],
         cache_path=str(cache_path),
-        scope=["user-library-read", "playlist-read-private"],
+        scope=[
+            "user-library-read",
+            "playlist-read-private",
+            "playlist-read-collaborative",
+        ],
+        open_browser=has_browser(),
     )
     try:
-        auth.get_access_token(check_cache=True)
+        if not is_signed_in(auth):
+            if not sys.stdin.isatty():
+                logger.error(
+                    "Not signed in to Spotify, or the sign-in has expired. "
+                    "Run 'exportify-cli --list' in a terminal to sign in."
+                )
+                sys.exit(1)
+            auth.get_access_token(check_cache=False)
     except SpotifyOauthError as err:
         logger.error(f"Spotify authentication failed: {err}")
         sys.exit(1)
-    return spotipy.Spotify(auth_manager=auth, retries=10)
+    return spotipy.Spotify(auth_manager=auth, retries=10, requests_timeout=30)
 
 
 def list_playlists(playlists: list[dict]) -> None:
@@ -214,7 +258,7 @@ def fetch_user_targets(
                 {
                     "name": user_data.get("display_name") or uid,
                     "uid": uid,
-                    "targets": [t for t in items if t.get("uri")],
+                    "targets": [t for t in items if t and t.get("uri")],
                 }
             )
         except spotipy.SpotifyException as e:
@@ -439,16 +483,27 @@ def main(
         click.echo("Error: -o - requires a single format (use -f).", err=True)
         sys.exit(1)
     out_dir = None if to_stdout else Path(output)
-    for pl in targets:
-        exporter.export_playlist(pl, out_dir)
+    jobs = [(pl, out_dir) for pl in targets]
     for ut in users_targets:
         user_out_dir = (
             out_dir / sanitize_filename(f"{ut['name']} [{ut['uid']}]")
             if out_dir is not None
             else None
         )
-        for pl in ut["targets"]:
-            exporter.export_playlist(pl, user_out_dir)
+        jobs += [(pl, user_out_dir) for pl in ut["targets"]]
+
+    own_id = client.me()["id"] if export_all else None
+    withheld: list[str] = []
+    failed: list[str] = []
+    for pl, directory in jobs:
+        try:
+            exporter.export_playlist(pl, directory)
+        except Exception as e:
+            if own_id and is_withheld(pl, e, own_id):
+                withheld.append(pl["name"])
+            else:
+                logger.exception(f"Failed to export '{pl['name']}'")
+                failed.append(pl["name"])
 
     if exporter.exported_playlists > 1:
         click.echo(
@@ -456,8 +511,10 @@ def main(
             f"from {exporter.exported_playlists} playlists.",
             err=to_stdout,
         )
-    if unmatched or failed_users:
-        skipped = [*unmatched, *failed_users]
+    if withheld:
+        click.echo(f"Skipped (not shared by Spotify): {', '.join(withheld)}", err=True)
+    if unmatched or failed_users or failed:
+        skipped = [*unmatched, *failed_users, *failed]
         click.echo(f"Skipped (not found or failed): {', '.join(skipped)}", err=True)
         sys.exit(2)
     sys.exit(0)

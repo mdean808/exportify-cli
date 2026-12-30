@@ -61,6 +61,12 @@ exportify-cli --logout
 
 You may also revoke access in https://www.spotify.com/us/account/apps/.
 
+### Scheduled and headless runs:
+
+- **Signing in without a browser:** run `exportify-cli --list` in a terminal. It prints a link to open on any device, then asks for the URL you were redirected to.
+- **Sign in every 6 months:** Spotify's sign-ins [last 180 days](https://developer.spotify.com/personal/documentation/web-api/concepts/refresh-tokens). After that, a scheduled run exits with code 1 until you run `exportify-cli --list` in a terminal again.
+- **Playlists that can't be exported:** the rest are still exported, and the ones that failed are named at the end with exit code 2. With `--all`, playlists Spotify won't share, such as Discover Weekly, are skipped and don't count as failures.
+
 ---
 
 ## Configuration:

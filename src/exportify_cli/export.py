@@ -70,6 +70,15 @@ FIELD_ALIASES = {
 
 URI_HEADERS = ["Track URI", "Artist URI(s)", "Album URI"]
 EXTERNAL_ID_HEADERS = ["Track ISRC", "Album UPC"]
+ALBUM_LOOKUP_HEADERS = {"Record Label", "Album UPC"}
+
+
+def _page_items(results: dict | None, key: str) -> list[dict]:
+    """Get a page's items, refusing a response that doesn't have any field
+    for them, so an API change can't pass for an empty playlist."""
+    if not results or key not in results:
+        raise ValueError(f"Spotify's response has no '{key}' field")
+    return results[key]
 
 
 def _track_of(item: dict) -> dict | None:
@@ -203,7 +212,7 @@ class SpotifyExporter:
     ) -> list[dict]:
         """Fetch all pages from a paginated endpoint (playlist_tracks, etc.)."""
         results = fetch_func(*args, **kwargs)
-        items: list[dict] = list(results.get(key, []))
+        items: list[dict] = list(_page_items(results, key))
 
         pbar = self._progress_bar(
             results.get("total"),
@@ -216,7 +225,7 @@ class SpotifyExporter:
 
         while results.get("next"):
             results = self.spotify.next(results)
-            page_items = results.get(key, [])
+            page_items = _page_items(results, key)
             items.extend(page_items)
             if pbar:
                 pbar.update(len(page_items))
@@ -278,8 +287,11 @@ class SpotifyExporter:
         track = _track_of(item)
         if not track or track.get("type") != "episode":
             return
-        episode = self.spotify.episode(track.get("id"))
-        track["release_date"] = episode.get("release_date")
+        try:
+            episode = self.spotify.episode(track.get("id"))
+            track["release_date"] = episode.get("release_date")
+        except spotipy.SpotifyException as e:
+            logger.warning(f"Failed to fetch episode {track.get('id')}: {e}")
         for artist in track.get("artists", []):
             artist["name"] = artist.get("type")
 
@@ -297,7 +309,12 @@ class SpotifyExporter:
             "id": "liked_songs",
             "tracks": {"total": liked_total},
         }
-        return [liked, *items]
+        playlists = [p for p in items if p]
+        if len(playlists) < len(items):
+            logger.warning(
+                f"Spotify returned {len(items) - len(playlists)} empty playlist entries."
+            )
+        return [liked, *playlists]
 
     def _fetch_tracks(self, playlist: dict) -> list[dict]:
         name, pid = playlist["name"], playlist["id"]
@@ -315,11 +332,19 @@ class SpotifyExporter:
                 self.spotify.playlist_tracks, "items", pid, desc=desc
             )
         for item in items:
+            if "item" not in item and "track" not in item:
+                raise ValueError("Spotify's response has no 'item' or 'track' field")
             self._fix_episode(item)
         return items
 
     def _album_lookup(self, items: list[dict]) -> dict[str, dict]:
-        """Batch-fetch album details for all tracks, using the cache."""
+        """Batch-fetch album details for all tracks, using the cache.
+
+        Skipped unless an exported field needs it: tracks already carry their
+        album's name, URI and release date, and Spotify counts every album
+        against the request quota."""
+        if ALBUM_LOOKUP_HEADERS.isdisjoint(self.fields):
+            return {}
         album_ids = {
             _track_of(i)["album"]["id"]
             for i in items
@@ -372,7 +397,7 @@ class SpotifyExporter:
                     or track.get("release_date"),
                     track.get("duration_ms"),
                     track.get("popularity"),
-                    item.get("added_by", {}).get("id"),
+                    (item.get("added_by") or {}).get("id"),
                     item.get("added_at"),
                     album.get("label"),
                     track.get("external_ids", {}).get("isrc"),
